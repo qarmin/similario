@@ -60,7 +60,7 @@ pub struct TemporalHash {
 impl TemporalHash {
     /// Hamming distance between two hashes (0-1000).
     pub fn hamming_distance(&self, other: &Self) -> u32 {
-        hamming_bitwise_fast::hamming_bitwise_fast(self.bits.as_raw_slice(), other.bits.as_raw_slice()) as u32
+        hamming_bitwise_fast::hamming_bitwise_fast(self.bits.as_raw_slice(), other.bits.as_raw_slice())
     }
 
     /// Normalized Hamming distance (0.0 = identical, 1.0 = completely different).
