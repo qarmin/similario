@@ -1,7 +1,7 @@
 ## Version 0.2.1 - 01.07.2026r
 
 ### Core
-- 
+- Hide console window on Windows
 
 ### Gui
 - Fixed compilation, due missing fontconfig deps
