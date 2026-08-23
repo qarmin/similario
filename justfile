@@ -89,6 +89,9 @@ prepare-test-videos:
 test-duplicates:
     cargo test --package similario_core --test integration_duplicates -- --nocapture
 
+test-corrupted:
+    cargo test --package similario_core --test integration_corrupted -- --nocapture
+
 binaries:
     rm -rf binaries || true
     mkdir binaries
