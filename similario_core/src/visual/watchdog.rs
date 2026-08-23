@@ -55,6 +55,13 @@ fn sweep_loop(registry: &Mutex<Vec<Entry>>) {
 
             let _ = entry.child.lock().expect("watchdog mutex poisoned").kill();
             *entry.outcome.lock().expect("watchdog mutex poisoned") = Some(reason);
+
+            // Reap in the background so the OS finishes tearing the process down
+            let child = Arc::clone(&entry.child);
+            std::thread::spawn(move || {
+                let _ = child.lock().expect("watchdog mutex poisoned").wait();
+            });
+
             false
         });
     }
@@ -111,7 +118,7 @@ mod tests {
     use super::*;
 
     fn spawn_sleep(secs: u64) -> Child {
-        Command::new("sleep")
+        Command::new(if cfg!(windows) { "timeout" } else { "sleep" })
             .arg(secs.to_string())
             .spawn()
             .expect("sleep binary available on test host")

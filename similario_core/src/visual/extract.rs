@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use image::GrayImage;
 use thiserror::Error;
@@ -174,7 +175,7 @@ fn run_ffmpeg_seeked(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::process_utils::disable_windows_console_window(&mut cmd);
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             FrameExtractError::FfmpegNotFound
         } else {
@@ -183,33 +184,89 @@ fn run_ffmpeg_seeked(
     })?;
 
     let timeout = timeout.for_duration(duration);
+    let stderr_rx = spawn_stderr_drain(child.stderr.take().expect("stderr piped at spawn"));
+
     let watched = watchdog::watch(child, timeout, stop_flag);
 
-    let result = read_stdout_checked(watched.child(), max_frames * FRAME_BYTES);
-
-    match watched.outcome() {
-        Some(KillReason::Stopped) => Err(FrameExtractError::Stopped),
-        Some(KillReason::TimedOut) => {
-            log::warn!(
-                "ffmpeg timed out after {}s extracting frames from {} (seek={seek_secs:.3}s, dur={duration:.3}s) - \
-                 file is likely corrupt or got the process stuck",
-                timeout.as_secs(),
-                path.display(),
-            );
-            Err(FrameExtractError::TimedOut {
-                seconds: timeout.as_secs(),
-            })
-        }
-        None => result,
-    }
+    read_stdout_checked(&watched, max_frames * FRAME_BYTES, path, seek_secs, duration, timeout, stderr_rx)
 }
 
-/// Reads child stdout to EOF. Cancellation/timeout is handled externally by
-/// the global watchdog (see `watchdog::watch`), which kills the child -
-/// closing the pipe and unblocking the read - rather than this loop polling
-/// a flag itself.
+/// Drain stderr on a background thread to prevent ffmpeg from deadlocking
+/// when the pipe buffer fills. Must run concurrently with stdout.
+fn spawn_stderr_drain(stderr: std::process::ChildStderr) -> mpsc::Receiver<String> {
+    use std::io::{BufRead, BufReader};
+    const STDERR_CAP: usize = 8192;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tail = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            tail.push_str(&line);
+            tail.push('\n');
+            if tail.len() > STDERR_CAP {
+                let excess = tail.len() - STDERR_CAP;
+                tail.drain(..excess);
+            }
+        }
+        let _ = tx.send(tail);
+    });
+    rx
+}
+
+/// Reads child stdout to EOF on a background thread to handle wedged processess
+/// from ffmpeg filling the OS pipe buffer on corrupt input. Cancellation/timeout 
+/// is handled externally by the global watchdog (see `watchdog::watch`)
+fn read_stdout_checked(
+    watched: &watchdog::Watched,
+    capacity: usize,
+    path: &Path,
+    seek_secs: f64,
+    duration: f64,
+    timeout: Duration,
+    stderr_rx: mpsc::Receiver<String>,
+) -> Result<Vec<u8>, FrameExtractError> {
+    let child_handle = Arc::clone(watched.child());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_stdout(&child_handle, capacity));
+    });
+
+    let raw = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(r) => break r?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(reason) = watched.outcome() {
+                    return Err(match reason {
+                        KillReason::Stopped => FrameExtractError::Stopped,
+                        KillReason::TimedOut => {
+                            log::warn!(
+                                "ffmpeg timed out after {}s extracting frames from {} (seek={seek_secs:.3}s, \
+                                 dur={duration:.3}s)",
+                                timeout.as_secs(),
+                                path.display(),
+                            );
+                            FrameExtractError::TimedOut { seconds: timeout.as_secs() }
+                        }
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(FrameExtractError::Io(std::io::Error::other("ffmpeg stdout reader thread panicked")));
+            }
+        }
+    };
+
+    let status = watched.child().lock().expect("watchdog mutex poisoned").wait()?;
+    if !status.success() {
+        let stderr_tail = stderr_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+        return Err(FrameExtractError::FfmpegFailed(stderr_tail));
+    }
+
+    Ok(raw)
+}
+
 #[expect(clippy::indexing_slicing, reason = "buf[..n] bounded by read return value")]
-fn read_stdout_checked(child: &Arc<Mutex<Child>>, capacity: usize) -> Result<Vec<u8>, FrameExtractError> {
+fn read_stdout(child: &Arc<Mutex<Child>>, capacity: usize) -> Result<Vec<u8>, FrameExtractError> {
     let mut stdout = child
         .lock()
         .expect("watchdog mutex poisoned")
@@ -225,17 +282,6 @@ fn read_stdout_checked(child: &Arc<Mutex<Child>>, capacity: usize) -> Result<Vec
             Ok(n) => raw.extend_from_slice(&buf[..n]),
             Err(e) => return Err(FrameExtractError::Io(e)),
         }
-    }
-    drop(stdout);
-
-    let mut child = child.lock().expect("watchdog mutex poisoned");
-    let status = child.wait()?;
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut stderr);
-        }
-        return Err(FrameExtractError::FfmpegFailed(stderr));
     }
 
     Ok(raw)
