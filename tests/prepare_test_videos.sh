@@ -139,6 +139,36 @@ for orig in "$OUT"/*.mp4; do
         ffmpeg -y -i "$orig" -c copy \
             "$OUT/${base}_remux.mkv" 2>/dev/null
     fi
+
+    # 9. Corrupted (random bytes injected at 10 * 512KB regions) → extraction must not hang
+    if [[ ! -f "$OUT/${base}_corrupt.mp4" ]]; then
+        echo "  corrupt (distributed)"
+        cp "$orig" "$OUT/${base}_corrupt.mp4"
+        size=$(stat -c%s "$OUT/${base}_corrupt.mp4" 2>/dev/null || stat -f%z "$OUT/${base}_corrupt.mp4")
+        start=$(( size / 10 ))
+        span=$(( size - start ))
+        step=$(( span / 10 ))
+        for i in $(seq 0 9); do
+            offset=$(( start + i * step ))
+            dd if=/dev/urandom of="$OUT/${base}_corrupt.mp4" bs=1 seek="$offset" count=524288 conv=notrunc status=none
+        done
+    fi
+
+    # 10. Corrupted header (first 4KB overwritten) → extraction must not hang
+    if [[ ! -f "$OUT/${base}_corrupt_header.mp4" ]]; then
+        echo "  corrupt header"
+        cp "$orig" "$OUT/${base}_corrupt_header.mp4"
+        dd if=/dev/urandom of="$OUT/${base}_corrupt_header.mp4" bs=1 seek=0 count=4096 conv=notrunc status=none
+        
+    fi
+    
+    # 11. Truncated (first half of the file) → extraction must not hang
+    if [[ ! -f "$OUT/${base}_truncated.mp4" ]]; then
+        echo "  truncated"
+        size=$(stat -c%s "$orig" 2>/dev/null || stat -f%z "$orig")
+        half=$(( size / 2 ))
+        head -c "$half" "$orig" > "$OUT/${base}_truncated.mp4"
+    fi
 done
 
 echo ""
